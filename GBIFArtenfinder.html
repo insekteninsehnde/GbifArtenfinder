@@ -239,7 +239,7 @@
                         <span>Bei GBIF suchen</span>
                     </button>
                     <div class="text-[11px] text-slate-400 mt-0.5 text-center truncate">
-                        Max. 1.000 Funde pro Box
+                        Max. ca. 5.000 Funde pro Box
                     </div>
                 </div>
 
@@ -1044,6 +1044,31 @@
             }
         });
 
+        // --- Gruppen, die GBIF nicht als eigenes Taxon führt (Liste beliebig erweiterbar) ---
+        const CICADOMORPHA = 'Cicadidae Tettigarctidae Cercopidae Aphrophoridae Clastopteridae Machaerotidae Epipygidae Cicadellidae Membracidae Aetalionidae Myerslopiidae';
+        const FULGOROMORPHA = 'Delphacidae Cixiidae Achilidae Achilixiidae Acanaloniidae Caliscelidae Derbidae Dictyopharidae Eurybrachidae Flatidae Fulgoridae Gengidae Hypochthonellidae Issidae Kinnaridae Lophopidae Meenoplidae Nogodinidae Ricaniidae Tettigometridae Tropiduchidae';
+        const TAXON_GROUPS = [
+            { name: 'Auchenorrhyncha', de: 'Zikaden', families: `${CICADOMORPHA} ${FULGOROMORPHA}` },
+            { name: 'Cicadomorpha', de: 'Rundkopfzikaden', families: CICADOMORPHA },
+            { name: 'Fulgoromorpha', de: 'Spitzkopfzikaden', families: FULGOROMORPHA },
+            { name: 'Sternorrhyncha', de: 'Pflanzenläuse', families: 'Aphididae Adelgidae Phylloxeridae Psyllidae Triozidae Aphalaridae Liviidae Aleyrodidae Coccidae Diaspididae Pseudococcidae Eriococcidae Monophlebidae Margarodidae Ortheziidae Kermesidae Asterolecaniidae' },
+            // Heteroptera: nur in Europa vertretene Familien
+            { name: 'Heteroptera', de: 'Wanzen', families: 'Acanthosomatidae Alydidae Anthocoridae Aphelocheiridae Aradidae Artheneidae Berytidae Blissidae Ceratocombidae Cimicidae Coreidae Corixidae Cydnidae Cymidae Dipsocoridae Geocoridae Gerridae Hebridae Heterogastridae Hydrometridae Leptopodidae Lygaeidae Mesoveliidae Microphysidae Miridae Nabidae Naucoridae Nepidae Notonectidae Oxycarenidae Pentatomidae Piesmatidae Plataspidae Pleidae Pyrrhocoridae Reduviidae Rhopalidae Rhyparochromidae Saldidae Scutelleridae Stenocephalidae Thyreocoridae Tingidae Veliidae' }
+        ];
+        const findGroup = q => TAXON_GROUPS.find(g => [g.name, g.de].some(n => n.toLowerCase() === q.toLowerCase()));
+        const groupKeyCache = {};
+
+        async function resolveGroupKeys(group) {
+            if (groupKeyCache[group.name]) return groupKeyCache[group.name];
+            const keys = await Promise.all(group.families.split(' ').map(async family => {
+                const res = await fetch(`https://api.gbif.org/v1/species/match?name=${family}&rank=FAMILY&class=Insecta&strict=true`);
+                if (!res.ok) throw new Error(`GBIF API Status ${res.status}`);
+                const m = await res.json();
+                return m.matchType === 'EXACT' && m.rank === 'FAMILY' ? (m.acceptedUsageKey || m.usageKey) : null;
+            }));
+            return (groupKeyCache[group.name] = [...new Set(keys.filter(Boolean))]);
+        }
+
         // --- GBIF Species Autocomplete (Suggest API) ---
         let suggestTimeout = null;
 
@@ -1160,7 +1185,10 @@
                 const ql = query.toLowerCase();
                 combined.sort((x, y) => (y.scientificName.toLowerCase() === ql) - (x.scientificName.toLowerCase() === ql));
 
-                renderSpeciesSuggestions(combined.slice(0, 12));
+                const groups = TAXON_GROUPS.filter(g => [g.name, g.de].some(n => n.toLowerCase().startsWith(ql)))
+                    .map(g => ({ taxonKey: 0, scientificName: g.name, vernacularName: g.de, rank: 'SUBORDER', group: true }));
+
+                renderSpeciesSuggestions([...groups, ...combined].slice(0, 12));
             } catch (err) {
                 console.error('Fehler bei Artvorschlägen:', err);
             }
@@ -1181,7 +1209,7 @@
                             ${item.vernacularName ? `<span class="font-normal text-emerald-700 ml-1">(${escapeHtml(item.vernacularName)})</span>` : ''}
                         </div>
                         <div class="text-[11px] text-slate-400 truncate">
-                            ${escapeHtml(rankLabel(item.rank))} · Taxon-ID: ${item.taxonKey}${item.fuzzy ? ' · ähnlicher Treffer' : ''}
+                            ${escapeHtml(rankLabel(item.rank))} · ${item.group ? 'alle Familien der Gruppe' : 'Taxon-ID: ' + item.taxonKey}${item.fuzzy ? ' · ähnlicher Treffer' : ''}
                         </div>
                     </div>
                     <span class="text-xs text-emerald-600 font-medium shrink-0">Auswählen →</span>
@@ -1303,7 +1331,18 @@
                 let taxonKeyToUse = state.selectedTaxon.taxonKey;
                 let resolvedVernacular = state.selectedTaxon.vernacularName || '';
 
-                if (!taxonKeyToUse && rawInput) {
+                const group = findGroup(state.selectedTaxon.scientificName || rawInput);
+                let groupKeys = [];
+                if (group) {
+                    groupKeys = await resolveGroupKeys(group);
+                    if (myRun !== runId) return;
+                    if (!groupKeys.length) throw new Error('Keine Familien der Gruppe gefunden');
+                    state.selectedTaxon = { scientificName: group.name, vernacularName: group.de, rank: 'SUBORDER', taxonKey: null };
+                    resolvedVernacular = '';
+                    selectedTaxonInfo.innerHTML = `Gewählt: <span class="font-semibold italic">${group.name}</span> (${group.de}) · ${groupKeys.length} Familien`;
+                }
+
+                if (!group && !taxonKeyToUse && rawInput) {
                     try {
                         const matchRes = await fetch(`https://api.gbif.org/v1/species/match?name=${encodeURIComponent(rawInput)}`);
                         if (matchRes.ok) {
@@ -1323,9 +1362,9 @@
                     }
                 }
 
-                // Bis zu 1000 Datensätze in Seiten à 300 abrufen
+                // Bis zu ca. 5000 Datensätze in Seiten à 300 abrufen
                 const limit = 300;
-                const maxRecords = 1000;
+                const maxRecords = 5000;
                 let offset = 0;
                 let totalAvailable = 0;
 
@@ -1342,7 +1381,9 @@
                         params.append('decimalLongitude', `${minLon},${maxLon}`);
                     }
 
-                    if (taxonKeyToUse) {
+                    if (group) {
+                        groupKeys.forEach(k => params.append('taxonKey', k));
+                    } else if (taxonKeyToUse) {
                         params.append('taxonKey', taxonKeyToUse.toString());
                     } else {
                         params.append('scientificName', rawInput);
@@ -3232,7 +3273,7 @@
 
         // --- Taxonomische Rangstufen ---
         const RANK_DE = {
-            KINGDOM: 'Reich', PHYLUM: 'Stamm', CLASS: 'Klasse', ORDER: 'Ordnung', SUPERFAMILY: 'Überfamilie',
+            KINGDOM: 'Reich', PHYLUM: 'Stamm', CLASS: 'Klasse', ORDER: 'Ordnung', SUBORDER: 'Unterordnung', SUPERFAMILY: 'Überfamilie',
             FAMILY: 'Familie', SUBFAMILY: 'Unterfamilie', TRIBE: 'Tribus', GENUS: 'Gattung', SUBGENUS: 'Untergattung',
             SPECIES: 'Art', SUBSPECIES: 'Unterart', VARIETY: 'Varietät', FORM: 'Form'
         };
