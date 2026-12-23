@@ -139,14 +139,14 @@
                 <!-- 1. Artsuche mit Autocomplete -->
                 <div class="md:col-span-4 relative">
                     <label for="species-input" class="block text-xs font-semibold text-slate-600 mb-1">
-                        1. Art oder Familie suchen (wiss. oder deutsch)
+                        1. Art/Familie (wiss., deutsch) oder GBIF-Taxon-ID
                     </label>
                     <div class="relative">
                         <input 
                             type="text" 
                             id="species-input" 
                             value="Vanessa cardui"
-                            placeholder="z. B. Vanessa cardui, Pieridae, Weißlinge, Rotmilan..."
+                            placeholder="z. B. Vanessa cardui, Pieridae, Rotmilan, 2043501"
                             autocomplete="off"
                             class="w-full pl-9 pr-8 py-2 text-sm bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none transition"
                         />
@@ -196,7 +196,6 @@
                     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[11px] text-slate-600">
                         <label class="inline-flex items-center gap-1" title="Zeigt die politische Grenze des gesuchten Ortes bzw. der Region (OpenStreetMap/Nominatim)"><input id="boundary-toggle" type="checkbox" class="accent-emerald-600"> Verwaltungsgrenze anzeigen</label>
                         <button type="button" id="boundary-use-btn" disabled class="px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-300 rounded-lg font-semibold">Als Suchfläche (exakte Grenze)</button>
-                        <button type="button" id="boundary-draw-btn" disabled title="Übernimmt die Grenze als normal gezeichnete Fläche mit verschiebbaren Ecken" class="px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-300 rounded-lg font-semibold">Als gezeichnete Fläche</button>
                         <span id="boundary-info" class="text-slate-400 truncate"></span>
                     </div>
                 </div>
@@ -868,19 +867,29 @@
             modePolyBtn.className = 'px-2.5 py-1 rounded-lg font-semibold border transition ' + (state.mode === 'poly' ? on : off);
             polyActions.classList.toggle('hidden', state.mode !== 'poly');
             polyHint.classList.toggle('hidden', state.mode !== 'poly');
+            updatePolyButtons();
             radiusSelect.disabled = state.mode === 'poly';
             radiusSelect.classList.toggle('opacity-50', state.mode === 'poly');
         }
 
+        /** Bei gesperrter Grenze gibt es nichts zu schließen oder zurückzunehmen */
+        function updatePolyButtons() {
+            ['poly-close-btn', 'poly-undo-btn'].forEach(id => document.getElementById(id).classList.toggle('hidden', !!state.polygon.locked));
+        }
+
         function updatePolyInfoUI() {
             const pg = state.polygon;
+            updatePolyButtons();
             const n = pg.pts.length;
             if (pg.closed && n >= 3) {
                 const b = L.latLngBounds(pg.pts);
                 state.bounds = b;
                 bboxSizeLabel.textContent = `Fläche: ${n} Ecken, ca. ${polygonAreaKm2(pg.pts).toFixed(1)} km²`;
                 bboxCoordsDisplay.textContent = `Lat: ${b.getSouth().toFixed(4)}–${b.getNorth().toFixed(4)} | Lon: ${b.getWest().toFixed(4)}–${b.getEast().toFixed(4)}`;
-                polyHint.textContent = 'Ecken ziehen · weiße Punkte auf den Kanten anklicken = neue Ecke · Rechtsklick/langer Druck auf Ecke = löschen';
+                if (pg.locked) bboxSizeLabel.textContent = `Verwaltungsgrenze, ca. ${polygonAreaKm2(pg.pts).toFixed(1)} km²`;
+                polyHint.textContent = pg.locked
+                    ? 'Verwaltungsgrenze – nicht veränderbar. Für eine eigene Fläche auf „✕ Neu“ klicken.'
+                    : 'Ecken ziehen · weiße Punkte auf den Kanten anklicken = neue Ecke · Rechtsklick/langer Druck auf Ecke = löschen';
             } else {
                 bboxSizeLabel.textContent = `Fläche: ${n} Punkt${n === 1 ? '' : 'e'}`;
                 bboxCoordsDisplay.textContent = 'Klicke auf die Karte, um Eckpunkte zu setzen';
@@ -901,6 +910,8 @@
                 polyShape = pg.closed && pts.length >= 3 ? L.polygon(pts, style) : L.polyline(pts, style);
                 polyShape.addTo(polyLayerGroup);
             }
+
+            if (pg.locked) return;   // Verwaltungsgrenze: keine Ziehpunkte, keine neuen Ecken
 
             pts.forEach((pt, i) => {
                 const icon = L.divIcon({
@@ -967,7 +978,7 @@
         function searchPolygon() {
             const pg = state.polygon;
             if (!pg.closed) return;
-            if (polygonSelfIntersects(pg.pts)) {
+            if (!state.exactBoundary && polygonSelfIntersects(pg.pts)) {
                 showToast('Die Kanten überschneiden sich – bitte Ecken so verschieben, dass sich die Fläche nicht kreuzt.', 'warning');
                 return;
             }
@@ -1008,6 +1019,7 @@
         document.getElementById('poly-clear-btn').addEventListener('click', resetPolygon);
         document.getElementById('poly-undo-btn').addEventListener('click', () => {
             const pg = state.polygon;
+            if (pg.locked) return;
             if (pg.closed) { pg.closed = false; } else { pg.pts.pop(); }
             redrawPolygon();
             updatePolyInfoUI();
@@ -1069,6 +1081,32 @@
             return (groupKeyCache[group.name] = [...new Set(keys.filter(Boolean))]);
         }
 
+        // --- Suche per GBIF-Taxon-ID ("2043501" oder "ID: 2043501") ---
+        const parseTaxonId = q => {
+            const m = String(q || '').trim().match(/^(?:(?:gbif[\s-]*)?(?:taxon[\s-]*)?(?:id|key)\s*[:#=]?\s*)?(\d+)$/i);
+            return m ? Number(m[1]) : null;
+        };
+        const taxonIdCache = {};
+        /** Liefert das Taxon zur ID, null wenn es die ID nicht gibt; wirft bei Verbindungsfehlern */
+        async function lookupTaxonId(id) {
+            if (taxonIdCache[id]) return taxonIdCache[id];
+            const res = await fetch(`https://api.gbif.org/v1/species/${id}`);
+            if (res.status === 404 || res.status === 400) return null;
+            if (!res.ok) throw new Error(`GBIF API Status ${res.status}`);
+            const t = await res.json();
+            let vernacularName = '';
+            try {
+                const v = await fetch(`https://api.gbif.org/v1/species/${id}/vernacularNames?limit=200`);
+                if (v.ok) vernacularName = ((await v.json()).results || []).find(x => x.language === 'deu')?.vernacularName || '';
+            } catch (_) {}
+            return (taxonIdCache[id] = {
+                taxonKey: id,
+                scientificName: t.canonicalName || t.scientificName || `Taxon ${id}`,
+                vernacularName,
+                rank: t.rank || ''
+            });
+        }
+
         // --- GBIF Species Autocomplete (Suggest API) ---
         let suggestTimeout = null;
 
@@ -1119,6 +1157,13 @@
 
         async function fetchSpeciesSuggestions(query) {
             try {
+                const id = parseTaxonId(query);
+                if (id) {
+                    const taxon = await lookupTaxonId(id);
+                    if (speciesInput.value.trim() !== query) return;   // Eingabe wurde inzwischen geändert
+                    renderSpeciesSuggestions(taxon ? [taxon] : []);
+                    return;
+                }
                 // Parallel GBIF Suggest (wissenschaftlich) und Vernacular Search (deutsche Trivialnamen) abfragen
                 const [suggestRes, searchRes] = await Promise.all([
                     fetch(`https://api.gbif.org/v1/species/suggest?q=${encodeURIComponent(query)}&limit=8`),
@@ -1342,6 +1387,24 @@
                     selectedTaxonInfo.innerHTML = `Gewählt: <span class="font-semibold italic">${group.name}</span> (${group.de}) · ${groupKeys.length} Familien`;
                 }
 
+                const inputId = parseTaxonId(rawInput);
+                if (!group && !taxonKeyToUse && inputId) {
+                    const taxon = await lookupTaxonId(inputId);
+                    if (myRun !== runId) return;
+                    if (!taxon) {
+                        resultsCountBadge.textContent = '0 Treffer';
+                        resultsSubtitle.textContent = `Unbekannte Taxon-ID: ${inputId}`;
+                        exportCsvBtn.disabled = true;
+                        applyFilterAndSort();
+                        showToast(`GBIF kennt keine Taxon-ID ${inputId}.`, 'warning');
+                        return;
+                    }
+                    state.selectedTaxon = { ...taxon };
+                    taxonKeyToUse = taxon.taxonKey;
+                    resolvedVernacular = taxon.vernacularName;
+                    selectedTaxonInfo.innerHTML = `Gewählt: <span class="font-semibold italic">${escapeHtml(taxon.scientificName)}</span>${taxon.vernacularName ? ` (${escapeHtml(taxon.vernacularName)})` : ''} · ${escapeHtml(rankLabel(taxon.rank))} · Taxon-ID: ${taxon.taxonKey}`;
+                }
+
                 if (!group && !taxonKeyToUse && rawInput) {
                     try {
                         const matchRes = await fetch(`https://api.gbif.org/v1/species/match?name=${encodeURIComponent(rawInput)}`);
@@ -1375,7 +1438,12 @@
                         offset: offset.toString()
                     });
                     if (state.mode === 'poly') {
-                        params.append('geometry', polygonWkt(state.polygon.pts));
+                        let area = state.polygon.pts;
+                        if (state.exactBoundary && polygonSelfIntersects(area)) {
+                            const b = L.latLngBounds(area);
+                            area = [b.getSouthWest(), b.getSouthEast(), b.getNorthEast(), b.getNorthWest()];
+                        }
+                        params.append('geometry', polygonWkt(area));
                     } else {
                         params.append('decimalLatitude', `${minLat},${maxLat}`);
                         params.append('decimalLongitude', `${minLon},${maxLon}`);
@@ -1402,8 +1470,7 @@
 
                     for (const rec of batch) {
                         if (state.mode === 'poly' && typeof rec.decimalLatitude === 'number' && typeof rec.decimalLongitude === 'number'
-                            && (!pointInPolygon(rec.decimalLatitude, rec.decimalLongitude, state.polygon.pts)
-                            || (state.exactBoundary && !state.exactBoundary.some(r => pointInPolygon(rec.decimalLatitude, rec.decimalLongitude, r))))) continue;
+                            && !(state.exactBoundary || [state.polygon.pts]).some(r => pointInPolygon(rec.decimalLatitude, rec.decimalLongitude, r))) continue;
                         state.allOccurrences.push(normalizeOccurrence(rec, resolvedVernacular));
                     }
 
@@ -3324,15 +3391,19 @@
             const name = (prompt('Name der Fläche:', 'Suchfläche') || '').trim();
             if (!name) return;
             const ring = pts.map(q => [+q.lng.toFixed(6), +q.lat.toFixed(6)]); ring.push(ring[0]);
-            const gj = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: { name, saved: new Date().toISOString() }, geometry: { type: 'Polygon', coordinates: [ring] } }] };
+            const gj = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: { name, saved: new Date().toISOString(), locked: !!state.polygon.locked,
+                exactBoundary: state.exactBoundary ? state.exactBoundary.map(r => r.map(q => [+q.lng.toFixed(6), +q.lat.toFixed(6)])) : undefined }, geometry: { type: 'Polygon', coordinates: [ring] } }] };
             download(name.replace(/[^\w\-äöüÄÖÜß]+/g, '_') + '.geojson.json', JSON.stringify(gj, null, 2));
             showToast('Fläche gespeichert.', 'success');
         });
-        function loadPolygonFromJson(text, exact) {
+        function loadPolygonFromJson(text, exact, locked) {
             try {
                 const j = JSON.parse(text);
                 const feats = j.type === 'FeatureCollection' ? j.features : [j.type === 'Feature' ? j : { geometry: j }];
-                const g = (feats.find(f => f.geometry && /Polygon/.test(f.geometry.type)) || {}).geometry;
+                const feat = feats.find(f => f.geometry && /Polygon/.test(f.geometry.type)) || {};
+                const g = feat.geometry;
+                const props = feat.properties || {};
+                if (!exact && Array.isArray(props.exactBoundary)) exact = props.exactBoundary.map(r => r.map(c => L.latLng(c[1], c[0])));
                 if (!g) throw new Error('kein Polygon');
                 const ring = g.type === 'MultiPolygon' ? g.coordinates[0][0] : g.coordinates[0];
                 let pts = ring.map(c => [c[1], c[0]]);
@@ -3340,7 +3411,7 @@
                 if (pts.length < 3) throw new Error('zu wenige Punkte');
                 pts = pts.map(c => L.latLng(c[0], c[1]));
                 setMode('poly');
-                state.polygon = { pts, closed: true };
+                state.polygon = { pts, closed: true, locked: !!(locked || props.locked) };
                 state.exactBoundary = exact || null;
                 redrawPolygon(); updatePolyInfoUI();
                 map.fitBounds(L.latLngBounds(pts), { padding: [40, 40] });
@@ -3378,7 +3449,8 @@
             const h = new URLSearchParams();
             h.set('s', speciesInput.value.trim());
             if (state.mode === 'poly' && state.polygon.closed) h.set('poly', state.polygon.pts.map(q => q.lat.toFixed(5) + ',' + q.lng.toFixed(5)).join(';'));
-            else if (state.bounds) h.set('b', [state.bounds.getSouth(), state.bounds.getWest(), state.bounds.getNorth(), state.bounds.getEast()].map(v => v.toFixed(5)).join(','));
+            if (state.mode === 'poly' && state.polygon.locked) h.set('lock', '1');
+            if (state.mode !== 'poly' && state.bounds) h.set('b', [state.bounds.getSouth(), state.bounds.getWest(), state.bounds.getNorth(), state.bounds.getEast()].map(v => v.toFixed(5)).join(','));
             [['y1','f-year1'],['y2','f-year2'],['se','f-season'],['ba','f-basis']].forEach(([k, id]) => { const v = document.getElementById(id).value; if (v) h.set(k, v); });
             if (document.getElementById('f-photo').checked) h.set('ph', '1');
             if (document.getElementById('f-unc').checked) h.set('un', '1');
@@ -3405,7 +3477,7 @@
             document.getElementById('f-unc').checked = h.has('un');
             if (h.get('poly')) {
                 const pts = h.get('poly').split(';').map(t => t.split(',').map(Number));
-                loadPolygonFromJson(JSON.stringify({ type: 'Polygon', coordinates: [pts.map(q => [q[1], q[0]])] }));
+                loadPolygonFromJson(JSON.stringify({ type: 'Polygon', coordinates: [pts.map(q => [q[1], q[0]])] }), null, h.has('lock'));
             } else if (h.get('b')) {
                 const [a, b, c, d] = h.get('b').split(',').map(Number);
                 const bb = L.latLngBounds([a, b], [c, d]);
@@ -3421,7 +3493,7 @@
         const boundaryInfo = document.getElementById('boundary-info');
         function clearBoundary() {
             if (boundaryLayer) { map.removeLayer(boundaryLayer); boundaryLayer = null; }
-            boundaryRings = null; boundaryUseBtn.disabled = true; document.getElementById('boundary-draw-btn').disabled = true; boundaryInfo.textContent = '';
+            boundaryRings = null; boundaryUseBtn.disabled = true; boundaryInfo.textContent = '';
         }
         async function showBoundary() {
             const q = locationInput.value.trim();
@@ -3441,7 +3513,7 @@
                 const polys = hit.geojson.type === 'MultiPolygon' ? hit.geojson.coordinates : [hit.geojson.coordinates];
                 boundaryRings = polys.map(pl => pl[0]).sort((a, b) => b.length - a.length);
                 map.fitBounds(boundaryLayer.getBounds(), { padding: [30, 30] });
-                boundaryUseBtn.disabled = false; document.getElementById('boundary-draw-btn').disabled = false;
+                boundaryUseBtn.disabled = false;
                 boundaryInfo.textContent = (hit.display_name || '').split(',').slice(0, 2).join(',') + ' · © OSM';
             } catch (e) { if (run === boundaryRun) boundaryInfo.textContent = 'Grenze konnte nicht geladen werden.'; }
         }
@@ -3461,17 +3533,9 @@
             let ring = boundaryRings[0], tol = 0.0002;
             while (ring.length > 150 && tol < 0.5) { ring = simplifyRing(boundaryRings[0], tol); tol *= 1.6; }
             const exact = boundaryRings.map(r => r.map(c => L.latLng(c[1], c[0])));
-            loadPolygonFromJson(JSON.stringify({ type: 'Polygon', coordinates: [ring] }), exact);
+            loadPolygonFromJson(JSON.stringify({ type: 'Polygon', coordinates: [ring] }), exact, true);
             showToast('Es werden nur Nachweise innerhalb der exakten Verwaltungsgrenze angezeigt.', 'info');
             if (boundaryRings.length > 1) showToast('Gebiet besteht aus mehreren Teilen – es wird nur der größte Teil als Suchfläche verwendet.', 'info');
-        });
-        document.getElementById('boundary-draw-btn').addEventListener('click', () => {
-            if (!boundaryRings) return;
-            let ring = boundaryRings[0], tol = 0.0005;
-            while (ring.length > 60 && tol < 0.5) { ring = simplifyRing(boundaryRings[0], tol); tol *= 1.5; }
-            loadPolygonFromJson(JSON.stringify({ type: 'Polygon', coordinates: [ring] }), null);
-            showToast(`Grenze als gezeichnete Fläche übernommen (${ring.length - 1} Ecken) – Ecken lassen sich verschieben, per Rechtsklick löschen oder per Kantenpunkt ergänzen.`, 'success');
-            if (boundaryRings.length > 1) showToast('Nur der größte Teil des Gebiets wurde übernommen.', 'info');
         });
         boundaryToggle.addEventListener('change', showBoundary);
 
